@@ -12,6 +12,7 @@ frontend/dist/
 frontend/build/
 backend/dist/
 *.egg-info/
+*.tsbuildinfo
 
 # Environment & Secrets
 .env

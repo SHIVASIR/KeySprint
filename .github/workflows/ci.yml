@@ -13,8 +13,8 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: "npm"
@@ -24,7 +24,7 @@ jobs:
       - run: npm test
       - run: npm run build
 
-  backend:
+  backend-sqlite:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -32,10 +32,62 @@ jobs:
     env:
       PYTHONPATH: .
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m pytest -v
-      - run: alembic upgrade head
+      - name: Verify SQLite Alembic upgrade/downgrade/upgrade cycle
+        run: |
+          DATABASE_URL=sqlite:///./ci_sqlite_mig.db alembic upgrade head
+          DATABASE_URL=sqlite:///./ci_sqlite_mig.db alembic downgrade base
+          DATABASE_URL=sqlite:///./ci_sqlite_mig.db alembic upgrade head
+          rm -f ci_sqlite_mig.db
+
+  backend-postgres:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: keysprint_test
+          POSTGRES_USER: keysprint
+          POSTGRES_PASSWORD: keysprint_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PYTHONPATH: .
+      DATABASE_URL: postgresql+psycopg://keysprint:keysprint_ci_password@127.0.0.1:5432/keysprint_test
+      TEST_DATABASE_URL: postgresql+psycopg://keysprint:keysprint_ci_password@127.0.0.1:5432/keysprint_test
+      REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Verify PostgreSQL Alembic upgrade/downgrade/upgrade cycle
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+      - name: Run full pytest suite against PostgreSQL 16 + Redis 7
+        run: python -m pytest -v

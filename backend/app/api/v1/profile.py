@@ -3,9 +3,9 @@ from sqlalchemy import and_, desc, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_current_user_optional
+from app.api.v1.auth import clear_auth_cookies
 from app.core.database import get_db
 from app.core.rate_limit import enforce_rate_limit
-from app.core.security import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME
 from app.models.entities import (
     Friendship,
     Profile,
@@ -187,8 +187,7 @@ def delete_account(
 ) -> None:
     db.delete(current_user)
     db.commit()
-    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
-    response.delete_cookie(CSRF_COOKIE_NAME, path="/")
+    clear_auth_cookies(response)
 
 
 @router.get("/users/{username}")

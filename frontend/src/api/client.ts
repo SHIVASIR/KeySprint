@@ -14,10 +14,53 @@ export class ApiError extends Error {
   }
 }
 
+let memoryCsrfToken: string | null = null;
+
+export function clearCsrfToken(): void {
+  memoryCsrfToken = null;
+}
+
 function getCsrfTokenFromCookie(): string | null {
   if (typeof document === 'undefined') return null;
   const match = document.cookie.match(/(?:^|;\s*)ks_csrf=([^;]+)/);
   return match ? decodeURIComponent(match[1]) : null;
+}
+
+function captureCsrfHeader(response: Response): void {
+  const token = response.headers?.get?.('X-CSRF-Token');
+  if (token) {
+    memoryCsrfToken = token;
+  }
+}
+
+async function resolveCsrfToken(path: string): Promise<string | null> {
+  if (memoryCsrfToken) return memoryCsrfToken;
+  const cookieToken = getCsrfTokenFromCookie();
+  if (cookieToken) {
+    memoryCsrfToken = cookieToken;
+    return cookieToken;
+  }
+  if (path.startsWith('/api/v1/auth/login') || path.startsWith('/api/v1/auth/register')) {
+    return null;
+  }
+  try {
+    const csrfRes = await fetch(`${API_BASE_URL}/api/v1/auth/csrf`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    captureCsrfHeader(csrfRes);
+    if (memoryCsrfToken) return memoryCsrfToken;
+    if (csrfRes.ok) {
+      const payload = (await csrfRes.json()) as { csrf_token?: string };
+      if (payload.csrf_token) {
+        memoryCsrfToken = payload.csrf_token;
+        return payload.csrf_token;
+      }
+    }
+  } catch {
+    // Allow main request to proceed cleanly
+  }
+  return null;
 }
 
 export async function apiRequest<T>(
@@ -31,7 +74,7 @@ export async function apiRequest<T>(
   }
   const method = (options.method ?? 'GET').toUpperCase();
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    const csrf = getCsrfTokenFromCookie();
+    const csrf = await resolveCsrfToken(path);
     if (csrf) {
       headers.set('X-CSRF-Token', csrf);
     }
@@ -42,6 +85,7 @@ export async function apiRequest<T>(
     headers,
     credentials: 'include',
   });
+  captureCsrfHeader(response);
 
   if (!response.ok) {
     if (

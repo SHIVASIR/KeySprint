@@ -3,18 +3,19 @@ import json
 import logging
 import math
 import secrets
+import threading
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect, status
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.database import SessionLocal, get_db
-from app.core.rate_limit import enforce_rate_limit, rate_limiter
+from app.core.rate_limit import enforce_rate_limit, get_client_ip, rate_limiter
 from app.core.security import SESSION_COOKIE_NAME, decode_session_token
 from app.data.curriculum import RACE_PROMPTS
 from app.models.entities import LeaderboardEntry, RaceParticipant, RaceRoom, TestResult, User
@@ -150,7 +151,7 @@ def _find_room_by_ref(db: Session, room_ref: str) -> RaceRoom | None:
 
 
 def _record_invalid_room_attempt(request: Request | None) -> None:
-    client_ip = request.client.host if request and request.client else "unknown"
+    client_ip = get_client_ip(request)
     rate_limiter.check(f"race_invalid_code:{client_ip}", limit=8, window_seconds=300)
 
 
@@ -508,6 +509,220 @@ def _parse_int(value: object, name: str) -> int:
     return int(value)  # type: ignore[arg-type]
 
 
+_room_finish_locks_guard = threading.Lock()
+_room_finish_locks: dict[str, threading.RLock] = {}
+
+
+def _get_room_finish_lock(room_id: str) -> threading.RLock:
+    with _room_finish_locks_guard:
+        lock = _room_finish_locks.get(room_id)
+        if lock is None:
+            lock = threading.RLock()
+            _room_finish_locks[room_id] = lock
+        return lock
+
+
+def _lock_room_for_update(db: Session, room_id: str) -> RaceRoom | None:
+    stmt = select(RaceRoom).where(RaceRoom.id == room_id)
+    if db.bind is not None and db.bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
+
+
+def process_race_finish(
+    db: Session,
+    room_id: str,
+    user_id: str,
+    typed_text: object,
+    now_override: datetime | None = None,
+) -> tuple[dict | None, str | None]:
+    """
+    Atomically validate and record a participant's race completion.
+    Uses a per-room lock plus PostgreSQL FOR UPDATE row locking so concurrent finishes
+    receive strictly unique, deterministic placements and idempotent rewards.
+    """
+    with _get_room_finish_lock(room_id):
+        return _process_race_finish_locked(db, room_id, user_id, typed_text, now_override)
+
+
+def _process_race_finish_locked(
+    db: Session,
+    room_id: str,
+    user_id: str,
+    typed_text: object,
+    now_override: datetime | None = None,
+) -> tuple[dict | None, str | None]:
+    room = _lock_room_for_update(db, room_id)
+    part = db.scalar(
+        select(RaceParticipant).where(
+            RaceParticipant.room_id == room_id,
+            RaceParticipant.user_id == user_id,
+        )
+    )
+    if not room or not part:
+        return (None, None)
+    if room.status != "active" or room.started_at is None:
+        return (None, "Cannot finish a race that is not active.")
+    if part.finished:
+        return (None, "Duplicate finish submission rejected.")
+
+    prompt_len = len(room.prompt_text)
+    if not isinstance(typed_text, str) or len(typed_text) != prompt_len:
+        return (None, "Race submission must include complete typed_text matching prompt length.")
+
+    # Require progressive checkpoint tracking before finish (blocks instant auto-submit)
+    min_tracked_chars = int(prompt_len * MIN_TRACKED_PROGRESS_RATIO)
+    if (
+        part.progress_updates_count < MIN_PROGRESS_UPDATES_BEFORE_FINISH
+        or part.chars_typed < min_tracked_chars
+        or (prompt_len - part.chars_typed) > _max_single_update_chars(prompt_len)
+    ):
+        return (None, "Early or unverified finish rejected: progressive typing updates required.")
+
+    # Server-authoritative elapsed race duration (ignore any client timestamps)
+    now = now_override or datetime.now(timezone.utc)
+    started = _as_utc(room.started_at)
+    server_elapsed = (now - started).total_seconds()
+    min_plausible_elapsed = max(
+        MIN_RACE_DURATION_SECONDS, prompt_len / MAX_BURST_CHARS_PER_SECOND
+    )
+    if server_elapsed < min_plausible_elapsed:
+        return (None, "Early finish rejected: race completed faster than humanly plausible.")
+
+    # Enforce interval burst ceiling on the final tail between last checkpoint and finish
+    tail_chars = prompt_len - part.chars_typed
+    tail_dt = (
+        max(0.05, (now - _as_utc(part.last_progress_at)).total_seconds())
+        if part.last_progress_at
+        else server_elapsed
+    )
+    if (
+        tail_chars > 10 and (tail_chars / tail_dt) > MAX_BURST_CHARS_PER_SECOND
+    ) or (
+        tail_chars >= 2
+        and tail_dt < 0.20
+        and (tail_chars / tail_dt) > MAX_SHORT_CHUNK_CHARS_PER_SECOND
+    ):
+        return (None, "Suspicious final burst speed detected before finish.")
+
+    # Server-authoritative character grading
+    correct_chars = sum(
+        1
+        for expected_ch, typed_ch in zip(room.prompt_text, typed_text)
+        if expected_ch == typed_ch
+    )
+    incorrect_chars = prompt_len - correct_chars
+    total_chars = prompt_len
+
+    gross_wpm = round((total_chars / 5.0) / (server_elapsed / 60.0), 1)
+    net_wpm = round(
+        max(0.0, gross_wpm - (incorrect_chars / 5.0) / (server_elapsed / 60.0)), 1
+    )
+    accuracy = round((correct_chars / total_chars) * 100.0, 1)
+
+    if gross_wpm > 260 or net_wpm > MAX_CUMULATIVE_WPM:
+        return (None, "Submission flagged by server speed sanity check.")
+
+    intervals = list(part.progress_intervals_json or [])
+    interval_wpms = [float(item.get("interval_wpm", 0.0)) for item in intervals]
+    if tail_chars > 0:
+        tail_wpm = round((tail_chars / 5.0) / (max(tail_dt, 0.15) / 60.0), 1)
+        interval_wpms.append(tail_wpm)
+        intervals.append(
+            {
+                "second": max(1, round(server_elapsed)),
+                "chars": prompt_len,
+                "interval_wpm": tail_wpm,
+                "wpm": net_wpm,
+            }
+        )
+    server_consistency = _compute_race_consistency(interval_wpms)
+    server_timeline = [
+        {
+            "second": int(item.get("second", idx + 1)),
+            "wpm": float(item.get("interval_wpm", 0.0)),
+            "rawWpm": float(item.get("interval_wpm", 0.0)),
+            "accuracy": accuracy,
+            "errors": 0,
+        }
+        for idx, item in enumerate(intervals)
+    ]
+
+    try:
+        finished_before = (
+            db.scalar(
+                select(func.count(RaceParticipant.id)).where(
+                    RaceParticipant.room_id == room.id,
+                    RaceParticipant.finished.is_(True),
+                )
+            )
+            or 0
+        )
+
+        part.chars_typed = prompt_len
+        part.progress = 100
+        part.wpm = net_wpm
+        part.accuracy = accuracy
+        part.progress_intervals_json = intervals
+        part.finished = True
+        part.placement = int(finished_before) + 1
+        part.finished_at = now
+
+        client_rec_id = f"race-{room.id}-{user_id}"
+        existing_res = db.scalar(
+            select(TestResult).where(
+                TestResult.user_id == user_id,
+                TestResult.client_record_id == client_rec_id,
+            )
+        )
+        if not existing_res:
+            res = TestResult(
+                user_id=user_id,
+                client_record_id=client_rec_id,
+                mode="race",
+                category=f"race-{room.code}",
+                difficulty=room.difficulty,
+                duration_seconds=round(server_elapsed, 2),
+                gross_wpm=gross_wpm,
+                net_wpm=net_wpm,
+                accuracy=accuracy,
+                consistency=server_consistency,
+                correct_chars=correct_chars,
+                incorrect_chars=incorrect_chars,
+                total_chars=total_chars,
+                timeline_json=server_timeline,
+                verified_competitive=True,
+                imported_from_guest=False,
+            )
+            db.add(res)
+            db.flush()
+            db.add(
+                LeaderboardEntry(
+                    user_id=user_id,
+                    result_id=res.id,
+                    period="all",
+                    mode="race",
+                    net_wpm=net_wpm,
+                    accuracy=accuracy,
+                )
+            )
+
+        all_parts = db.scalars(
+            select(RaceParticipant).where(RaceParticipant.room_id == room.id)
+        ).all()
+        if all(p.finished for p in all_parts):
+            room.status = "finished"
+
+        db.flush()
+        evaluate_achievements(db, user_id, notify=True)
+        db.commit()
+        snapshot = _serialize_room(db, room)
+        return (snapshot, None)
+    except Exception:
+        db.rollback()
+        raise
+
+
 @router.websocket("/ws/races/{room_id}")
 async def race_websocket(websocket: WebSocket, room_id: str) -> None:
     origin = websocket.headers.get("origin")
@@ -723,207 +938,20 @@ async def race_websocket(websocket: WebSocket, room_id: str) -> None:
 
             elif msg_type == "finish":
                 with SessionLocal() as db:
-                    room = db.get(RaceRoom, room_id)
-                    part = db.scalar(
-                        select(RaceParticipant).where(
-                            RaceParticipant.room_id == room_id,
-                            RaceParticipant.user_id == user_id,
+                    try:
+                        snapshot, err_detail = process_race_finish(
+                            db, room_id, user_id, data.get("typed_text")
                         )
-                    )
-                    if not room or not part:
-                        continue
-                    if room.status != "active" or room.started_at is None:
-                        await websocket.send_json(
-                            {"type": "error", "detail": "Cannot finish a race that is not active."}
-                        )
-                        continue
-                    if part.finished:
+                    except IntegrityError:
                         await websocket.send_json(
                             {"type": "error", "detail": "Duplicate finish submission rejected."}
                         )
                         continue
-
-                    typed_text = data.get("typed_text")
-                    prompt_len = len(room.prompt_text)
-                    if not isinstance(typed_text, str) or len(typed_text) != prompt_len:
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "detail": "Race submission must include complete typed_text matching prompt length.",
-                            }
-                        )
-                        continue
-
-                    # Require progressive checkpoint tracking before finish (blocks instant auto-submit)
-                    min_tracked_chars = int(prompt_len * MIN_TRACKED_PROGRESS_RATIO)
-                    if (
-                        part.progress_updates_count < MIN_PROGRESS_UPDATES_BEFORE_FINISH
-                        or part.chars_typed < min_tracked_chars
-                        or (prompt_len - part.chars_typed) > _max_single_update_chars(prompt_len)
-                    ):
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "detail": "Early or unverified finish rejected: progressive typing updates required.",
-                            }
-                        )
-                        continue
-
-                    # Server-authoritative elapsed race duration (ignore any client timestamps)
-                    now = datetime.now(timezone.utc)
-                    started = _as_utc(room.started_at)
-                    server_elapsed = (now - started).total_seconds()
-                    min_plausible_elapsed = max(
-                        MIN_RACE_DURATION_SECONDS, prompt_len / MAX_BURST_CHARS_PER_SECOND
-                    )
-                    if server_elapsed < min_plausible_elapsed:
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "detail": "Early finish rejected: race completed faster than humanly plausible.",
-                            }
-                        )
-                        continue
-
-                    # Enforce interval burst ceiling on the final tail between last checkpoint and finish
-                    tail_chars = prompt_len - part.chars_typed
-                    tail_dt = (
-                        max(0.05, (now - _as_utc(part.last_progress_at)).total_seconds())
-                        if part.last_progress_at
-                        else server_elapsed
-                    )
-                    if (
-                        tail_chars > 10 and (tail_chars / tail_dt) > MAX_BURST_CHARS_PER_SECOND
-                    ) or (
-                        tail_chars >= 2
-                        and tail_dt < 0.20
-                        and (tail_chars / tail_dt) > MAX_SHORT_CHUNK_CHARS_PER_SECOND
-                    ):
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "detail": "Suspicious final burst speed detected before finish.",
-                            }
-                        )
-                        continue
-
-                    # Server-authoritative character grading
-                    correct_chars = sum(
-                        1
-                        for expected_ch, typed_ch in zip(room.prompt_text, typed_text)
-                        if expected_ch == typed_ch
-                    )
-                    incorrect_chars = prompt_len - correct_chars
-                    total_chars = prompt_len
-
-                    gross_wpm = round((total_chars / 5.0) / (server_elapsed / 60.0), 1)
-                    net_wpm = round(
-                        max(0.0, gross_wpm - (incorrect_chars / 5.0) / (server_elapsed / 60.0)), 1
-                    )
-                    accuracy = round((correct_chars / total_chars) * 100.0, 1)
-
-                    if gross_wpm > 260 or net_wpm > MAX_CUMULATIVE_WPM:
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "detail": "Submission flagged by server speed sanity check.",
-                            }
-                        )
-                        continue
-
-                    intervals = list(part.progress_intervals_json or [])
-                    interval_wpms = [float(item.get("interval_wpm", 0.0)) for item in intervals]
-                    if tail_chars > 0:
-                        tail_wpm = round((tail_chars / 5.0) / (max(tail_dt, 0.15) / 60.0), 1)
-                        interval_wpms.append(tail_wpm)
-                        intervals.append(
-                            {
-                                "second": max(1, round(server_elapsed)),
-                                "chars": prompt_len,
-                                "interval_wpm": tail_wpm,
-                                "wpm": net_wpm,
-                            }
-                        )
-                    server_consistency = _compute_race_consistency(interval_wpms)
-                    server_timeline = [
-                        {
-                            "second": int(item.get("second", idx + 1)),
-                            "wpm": float(item.get("interval_wpm", 0.0)),
-                            "rawWpm": float(item.get("interval_wpm", 0.0)),
-                            "accuracy": accuracy,
-                            "errors": 0,
-                        }
-                        for idx, item in enumerate(intervals)
-                    ]
-
-                    finished_before = len(
-                        db.scalars(
-                            select(RaceParticipant).where(
-                                RaceParticipant.room_id == room.id,
-                                RaceParticipant.finished.is_(True),
-                            )
-                        ).all()
-                    )
-
-                    part.chars_typed = prompt_len
-                    part.progress = 100
-                    part.wpm = net_wpm
-                    part.accuracy = accuracy
-                    part.progress_intervals_json = intervals
-                    part.finished = True
-                    part.placement = finished_before + 1
-                    part.finished_at = now
-
-                    client_rec_id = f"race-{room.id}-{user_id}"
-                    existing_res = db.scalar(
-                        select(TestResult).where(
-                            TestResult.user_id == user_id,
-                            TestResult.client_record_id == client_rec_id,
-                        )
-                    )
-                    if not existing_res:
-                        res = TestResult(
-                            user_id=user_id,
-                            client_record_id=client_rec_id,
-                            mode="race",
-                            category=f"race-{room.code}",
-                            difficulty=room.difficulty,
-                            duration_seconds=round(server_elapsed, 2),
-                            gross_wpm=gross_wpm,
-                            net_wpm=net_wpm,
-                            accuracy=accuracy,
-                            consistency=server_consistency,
-                            correct_chars=correct_chars,
-                            incorrect_chars=incorrect_chars,
-                            total_chars=total_chars,
-                            timeline_json=server_timeline,
-                            verified_competitive=True,
-                            imported_from_guest=False,
-                        )
-                        db.add(res)
-                        db.flush()
-                        db.add(
-                            LeaderboardEntry(
-                                user_id=user_id,
-                                result_id=res.id,
-                                period="all",
-                                mode="race",
-                                net_wpm=net_wpm,
-                                accuracy=accuracy,
-                            )
-                        )
-
-                    all_parts = db.scalars(
-                        select(RaceParticipant).where(RaceParticipant.room_id == room.id)
-                    ).all()
-                    if all(p.finished for p in all_parts):
-                        room.status = "finished"
-
-                    db.flush()
-                    evaluate_achievements(db, user_id, notify=True)
-                    db.commit()
-                    snapshot = _serialize_room(db, room)
-                await ws_manager.broadcast(room_id, {"type": "state", "room": snapshot})
+                if err_detail:
+                    await websocket.send_json({"type": "error", "detail": err_detail})
+                    continue
+                if snapshot:
+                    await ws_manager.broadcast(room_id, {"type": "state", "room": snapshot})
 
             else:
                 await websocket.send_json({"type": "error", "detail": "Unsupported message type."})

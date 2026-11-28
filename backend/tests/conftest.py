@@ -5,17 +5,22 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-os.environ["DATABASE_URL"] = "sqlite://"
+test_db_url = os.environ.get("TEST_DATABASE_URL", "sqlite://")
+os.environ["DATABASE_URL"] = test_db_url
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-suite"
 
 from app.core.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 
-TEST_ENGINE = create_engine(
-    "sqlite://",
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
+if test_db_url.startswith("sqlite"):
+    TEST_ENGINE = create_engine(
+        test_db_url,
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+else:
+    TEST_ENGINE = create_engine(test_db_url, pool_pre_ping=True)
+
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=TEST_ENGINE)
 
 
@@ -37,6 +42,12 @@ def setup_test_db():
 
     races_module.SessionLocal = TestingSessionLocal
     rate_limiter._buckets.clear()
+    if rate_limiter._redis is not None:
+        try:
+            for key in rate_limiter._redis.scan_iter("ks:rl:*"):
+                rate_limiter._redis.delete(key)
+        except Exception:
+            pass
 
     yield
     app.dependency_overrides.clear()

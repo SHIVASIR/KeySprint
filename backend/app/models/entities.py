@@ -334,7 +334,10 @@ class RaceRoom(Base):
 
 class RaceParticipant(Base):
     __tablename__ = "race_participants"
-    __table_args__ = (UniqueConstraint("room_id", "user_id", name="uq_room_participant"),)
+    __table_args__ = (
+        UniqueConstraint("room_id", "user_id", name="uq_room_participant"),
+        UniqueConstraint("room_id", "placement", name="uq_room_participant_placement"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     room_id: Mapped[str] = mapped_column(

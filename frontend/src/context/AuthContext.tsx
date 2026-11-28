@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiRequest } from '../api/client';
+import { apiRequest, clearCsrfToken } from '../api/client';
 import { listResultsLocal, saveResultLocal } from '../storage/db';
 
 export interface AuthUser {
@@ -109,6 +109,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       await apiRequest<void>('/api/v1/auth/logout', { method: 'POST' });
     } finally {
+      clearCsrfToken();
       setUser(null);
     }
   };
