@@ -107,7 +107,7 @@ class TestResult(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    client_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    client_record_id: Mapped[str] = mapped_column(String(160), nullable=False)
     mode: Mapped[str] = mapped_column(String(24), nullable=False)
     category: Mapped[str] = mapped_column(String(64), nullable=False)
     difficulty: Mapped[str] = mapped_column(String(16), nullable=False)

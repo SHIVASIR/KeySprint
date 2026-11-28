@@ -401,3 +401,98 @@ def test_race_finish_transaction_rolls_back_atomically_on_failure(client, monkey
         assert part and part.finished is False and part.placement is None
         assert db.query(TestResult).filter(TestResult.user_id == uid).count() == 0
         assert db.query(LeaderboardEntry).filter(LeaderboardEntry.user_id == uid).count() == 0
+
+
+def test_composite_client_record_ids_fit_schema_and_persist_without_truncation(client):
+    from app.data.curriculum import DEFAULT_CHALLENGES
+
+    col_limit = TestResult.__table__.c.client_record_id.type.length
+    assert col_limit is not None and col_limit >= 160
+
+    _register_user(client, "long_id_user", "longid@example.com")
+    prompt = "Schema column widths must safely store untruncated composite identifiers."
+
+    with races_module.SessionLocal() as db:
+        u = db.scalar(select(User).where(User.username == "long_id_user"))
+        assert u and len(u.id) == 36
+        room = RaceRoom(
+            code="LONGIDROOM0001",
+            invite_token="longid-invite-token-1234567890",
+            host_user_id=u.id,
+            status="active",
+            difficulty="easy",
+            is_private=True,
+            prompt_text=prompt,
+            started_at=datetime.now(timezone.utc) - timedelta(seconds=8),
+        )
+        db.add(room)
+        db.flush()
+        assert len(room.id) == 36
+        db.add(
+            RaceParticipant(
+                room_id=room.id,
+                user_id=u.id,
+                is_ready=True,
+                chars_typed=len(prompt) - 5,
+                progress=93,
+                progress_updates_count=3,
+                progress_intervals_json=[
+                    {"second": 3, "chars": 20, "interval_wpm": 65.0, "wpm": 65.0},
+                    {"second": 6, "chars": len(prompt) - 5, "interval_wpm": 66.0, "wpm": 65.5},
+                ],
+                last_progress_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+            )
+        )
+        db.commit()
+        room_id, uid = room.id, u.id
+
+    with races_module.SessionLocal() as db:
+        snapshot, err = process_race_finish(db, room_id, uid, prompt)
+        assert err is None and snapshot is not None
+
+        race_res = db.scalar(
+            select(TestResult).where(TestResult.user_id == uid, TestResult.mode == "race")
+        )
+        assert race_res is not None
+        expected_race_cid = f"race-{room_id}-{uid}"
+        assert len(expected_race_cid) == 78
+        assert race_res.client_record_id == expected_race_cid
+        assert len(race_res.client_record_id) <= col_limit
+
+        # Verify all default challenge composite IDs (65-71 chars) and max-width IDs (139 chars) fit cleanly
+        longest_slug = max((c["slug"] for c in DEFAULT_CHALLENGES), key=len)
+        max_default_challenge_cid = f"challenge-{longest_slug}-{'a' * 32}"
+        worst_case_challenge_cid = f"challenge-{'s' * 64}-{'j' * 64}"
+        assert len(max_default_challenge_cid) > 64
+        assert len(max_default_challenge_cid) <= col_limit
+        assert len(worst_case_challenge_cid) == 139 <= col_limit
+
+        db.add(
+            TestResult(
+                user_id=uid,
+                client_record_id=worst_case_challenge_cid,
+                mode="challenge",
+                category=longest_slug,
+                difficulty="hard",
+                duration_seconds=12.0,
+                gross_wpm=80.0,
+                net_wpm=80.0,
+                accuracy=100.0,
+                consistency=95.0,
+                correct_chars=100,
+                incorrect_chars=0,
+                total_chars=100,
+                verified_competitive=True,
+                imported_from_guest=False,
+            )
+        )
+        db.commit()
+
+        saved_ch = db.scalar(
+            select(TestResult).where(
+                TestResult.user_id == uid,
+                TestResult.client_record_id == worst_case_challenge_cid,
+            )
+        )
+        assert saved_ch is not None
+        assert saved_ch.client_record_id == worst_case_challenge_cid

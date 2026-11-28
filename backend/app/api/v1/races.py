@@ -524,7 +524,11 @@ def _get_room_finish_lock(room_id: str) -> threading.RLock:
 
 def _lock_room_for_update(db: Session, room_id: str) -> RaceRoom | None:
     stmt = select(RaceRoom).where(RaceRoom.id == room_id)
-    if db.bind is not None and db.bind.dialect.name != "sqlite":
+    try:
+        bind = db.get_bind()
+    except Exception:
+        bind = db.bind
+    if bind is not None and bind.dialect.name != "sqlite":
         stmt = stmt.with_for_update()
     return db.scalar(stmt)
 
