@@ -69,7 +69,12 @@ class RateLimiter:
             try:
                 import redis
 
-                self._redis = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+                self._redis = redis.Redis.from_url(
+                    settings.REDIS_URL,
+                    decode_responses=True,
+                    socket_connect_timeout=1.0,
+                    socket_timeout=1.0,
+                )
             except Exception:
                 self._redis = None
 

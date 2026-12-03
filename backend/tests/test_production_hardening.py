@@ -496,3 +496,48 @@ def test_composite_client_record_ids_fit_schema_and_persist_without_truncation(c
         )
         assert saved_ch is not None
         assert saved_ch.client_record_id == worst_case_challenge_cid
+
+
+def test_health_endpoint_verifies_database_and_fails_closed_when_unavailable(client):
+    from fastapi import HTTPException
+    from app.core.database import get_db
+    from app.main import app
+
+    ok = client.get("/health")
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["status"] == "ok"
+    assert body["database"] == "ok"
+
+    class _BrokenSession:
+        def execute(self, *_args, **_kwargs):
+            raise RuntimeError("Simulated DB outage")
+
+        def close(self):
+            pass
+
+    prev_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = lambda: _BrokenSession()
+    try:
+        degraded = client.get("/health")
+        assert degraded.status_code == 503
+        assert degraded.json()["status"] == "degraded"
+        assert degraded.json()["database"] == "error"
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_db] = prev_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
+
+    # Redis unreachable falls back cleanly to in-memory limiter without hanging
+    class _FailingRedis:
+        def incr(self, _key):
+            raise ConnectionError("Redis unreachable")
+
+    rate_limiter._redis = _FailingRedis()
+    try:
+        rate_limiter.check("fallback_scope:127.0.0.1", limit=1, window_seconds=60)
+        with pytest.raises(HTTPException):
+            rate_limiter.check("fallback_scope:127.0.0.1", limit=1, window_seconds=60)
+    finally:
+        rate_limiter._redis = None
