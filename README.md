@@ -16,7 +16,7 @@ KeySprint is a free, open-source (MIT) typing improvement ecosystem built for le
 - **Personal Progress & History (`/progress`, `/history`)**: Guest-first persistence using IndexedDB and localStorage with date/mode/category filtering.
 - **Competition Arena (`/arena`, `/leaderboard`)**: Verified global/daily/weekly/monthly leaderboards, challenges, and server-authoritative WebSocket multiplayer race rooms.
 
---
+---------
 
 ## Technology Stack
 
